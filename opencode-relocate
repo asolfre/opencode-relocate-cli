@@ -217,6 +217,124 @@ ENDJSON
   echo "created"
 }
 
+# ── Relink helpers ───────────────────────────────────────────────────────────
+
+# Populated by migrate_project_id: "created" (new project row inserted) or
+# "merged" (sessions folded into an existing project row).
+MIGRATE_MODE=""
+
+migrate_project_id() {
+  # Re-point all references from an old project ID to a new one.
+  # Arguments: old_id new_id
+  # If the new project row does not exist, it is created as a copy of the old
+  # row. If it already exists, sessions are merged into it. The old project row
+  # is removed at the end. Runs inside a single transaction.
+  #
+  # The project INSERT is built dynamically from the live schema so it keeps
+  # working if OpenCode adds or removes project columns.
+  local old_id="$1"
+  local new_id="$2"
+  local e_old e_new
+  e_old="$(sql_esc "$old_id")"
+  e_new="$(sql_esc "$new_id")"
+
+  local now_ms
+  now_ms="$(($(date +%s) * 1000))"
+
+  local new_exists
+  new_exists="$(sql_query "SELECT id FROM project WHERE id = '${e_new}';")"
+
+  local insert_sql=""
+  if [[ -z "$new_exists" ]]; then
+    # Build column + value lists dynamically from the project schema.
+    local insert_cols="" insert_vals=""
+    local cid cname rest
+    while IFS='|' read -r cid cname rest; do
+      [[ -z "$cname" ]] && continue
+      insert_cols+="${insert_cols:+, }\"${cname}\""
+      case "$cname" in
+        id)           insert_vals+="${insert_vals:+, }'${e_new}'" ;;
+        time_updated) insert_vals+="${insert_vals:+, }${now_ms}" ;;
+        *)            insert_vals+="${insert_vals:+, }\"${cname}\"" ;;
+      esac
+    done < <(sqlite3 "$OPENCODE_DB" "PRAGMA table_info('project');")
+    insert_sql="INSERT INTO project (${insert_cols}) SELECT ${insert_vals} FROM project WHERE id = '${e_old}';"
+    MIGRATE_MODE="created"
+  else
+    MIGRATE_MODE="merged"
+  fi
+
+  sql_query_strict "BEGIN TRANSACTION;
+${insert_sql}
+UPDATE session   SET project_id = '${e_new}' WHERE project_id = '${e_old}';
+UPDATE workspace SET project_id = '${e_new}' WHERE project_id = '${e_old}';
+UPDATE OR IGNORE permission SET project_id = '${e_new}' WHERE project_id = '${e_old}';
+DELETE FROM permission WHERE project_id = '${e_old}';
+DELETE FROM project WHERE id = '${e_old}';
+COMMIT;"
+}
+
+migrate_project_json_artifacts() {
+  # Move on-disk JSON artifacts from old project ID to new project ID.
+  # Arguments: old_id new_id worktree
+  local old_id="$1"
+  local new_id="$2"
+  local worktree="$3"
+
+  # ── Project JSON ────────────────────────────────────────────────
+  local old_json="${OPENCODE_PROJECTS_DIR}/${old_id}.json"
+  local new_json="${OPENCODE_PROJECTS_DIR}/${new_id}.json"
+
+  if [[ -f "$old_json" ]]; then
+    if [[ ! -d "$OPENCODE_PROJECTS_DIR" ]]; then
+      mkdir -p "$OPENCODE_PROJECTS_DIR"
+    fi
+    if command -v jq &>/dev/null; then
+      jq --arg id "$new_id" --arg wt "$worktree" \
+        'if .id then .id = $id else . end |
+         if .worktree then .worktree = $wt else . end' \
+        "$old_json" > "$new_json" 2>/dev/null \
+        && rm -f "$old_json" \
+        && ok "Migrated project JSON: ${old_id}.json -> ${new_id}.json" \
+        || warn "Failed to migrate project JSON via jq"
+    else
+      local old_sed new_sed
+      old_sed="$(printf '%s' "$old_id" | sed 's/[&/\]/\\&/g')"
+      new_sed="$(printf '%s' "$new_id" | sed 's/[&/\]/\\&/g')"
+      sed "s/${old_sed}/${new_sed}/g" "$old_json" > "$new_json" \
+        && rm -f "$old_json" \
+        && ok "Migrated project JSON: ${old_id}.json -> ${new_id}.json" \
+        || warn "Failed to migrate project JSON via sed"
+    fi
+  fi
+
+  # ── Session directory ───────────────────────────────────────────
+  local old_dir="${OPENCODE_SESSIONS_DIR}/${old_id}"
+  local new_dir="${OPENCODE_SESSIONS_DIR}/${new_id}"
+
+  if [[ -d "$old_dir" ]]; then
+    if [[ -d "$new_dir" ]]; then
+      # Merge contents into the existing directory
+      local moved=0
+      shopt -s nullglob
+      for f in "$old_dir"/*; do
+        mv "$f" "$new_dir/" 2>/dev/null && moved=$((moved + 1))
+      done
+      shopt -u nullglob
+      rmdir "$old_dir" 2>/dev/null || true
+      if [[ $moved -gt 0 ]]; then
+        ok "Merged ${moved} session file(s) into storage/session/${new_id}/"
+      else
+        info "Removed empty session directory storage/session/${old_id}/"
+      fi
+    else
+      mv "$old_dir" "$new_dir" \
+        && ok "Migrated session directory: ${old_id}/ -> ${new_id}/" \
+        || warn "Failed to migrate session directory"
+    fi
+  fi
+}
+
 # ── Session helpers ──────────────────────────────────────────────────────────
 
 list_project_sessions() {
@@ -1807,6 +1925,295 @@ cmd_split_project() {
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 }
 
+# ── Subcommand: relink ───────────────────────────────────────────────────────
+
+usage_relink() {
+  cat <<'EOF'
+Usage: opencode-relocate relink <path> [options]
+
+Re-link an OpenCode project after its initial (root) commit was recreated.
+
+OpenCode identifies a project by the hash of its first root commit
+(`git rev-list --max-parents=0 HEAD`). If you reset or recreate the initial
+commit, that hash changes and OpenCode treats the repo as a brand-new project,
+orphaning all previous sessions. This command migrates the existing project —
+sessions, workspaces, permissions, JSON artifacts, and the `.git/opencode`
+cache — from the OLD project ID to the NEW root-commit-derived ID.
+
+Arguments:
+  path   Path of the git repository whose root commit changed
+
+Options:
+  --old-id ID   Override the auto-detected old project ID
+  --new-id ID   Override the git-derived new project ID
+  --dry-run     Show what would change without making any changes
+  --help, -h    Show this help
+
+Auto-detection:
+  NEW_ID is derived from the repo's current root commit hash.
+  OLD_ID is found by looking up the project whose worktree matches <path>
+  but whose ID differs from NEW_ID, falling back to the cached value in
+  .git/opencode.
+
+Merge behavior:
+  If a project row for NEW_ID already exists (e.g. OpenCode was reopened
+  after the reset), the old sessions are merged into it. Otherwise a new
+  project row is created as a copy of the old one.
+
+Examples:
+  # Auto-detect old and new IDs and relink
+  opencode-relocate relink ~/Projects/my-app
+
+  # Preview changes only
+  opencode-relocate relink ~/Projects/my-app --dry-run
+
+  # Specify IDs explicitly
+  opencode-relocate relink ~/Projects/my-app \
+    --old-id eca18ff587da0906289bd984d8b0fd7622b69604 \
+    --new-id b761b3048a1c1129822fcfaaf9252db49dace055
+
+Notes:
+  - Sessions keep their existing directory; only the project ID changes.
+  - The .git/opencode cache is updated to the new ID.
+  - Undo/redo snapshots are per-project and are not migrated.
+EOF
+}
+
+cmd_relink() {
+  local path="" old_id_override="" new_id_override="" dry_run=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --help|-h)
+        usage_relink
+        exit 0
+        ;;
+      --old-id)
+        if [[ -z "${2:-}" ]]; then err "--old-id requires a value"; exit 1; fi
+        old_id_override="$2"; shift 2 ;;
+      --new-id)
+        if [[ -z "${2:-}" ]]; then err "--new-id requires a value"; exit 1; fi
+        new_id_override="$2"; shift 2 ;;
+      --dry-run)
+        dry_run=true; shift ;;
+      -*)
+        err "Unknown option: $1"; echo ""; usage_relink; exit 1 ;;
+      *)
+        if [[ -z "$path" ]]; then
+          path="$1"
+        else
+          err "Unexpected argument: $1"; echo ""; usage_relink; exit 1
+        fi
+        shift ;;
+    esac
+  done
+
+  if [[ -z "$path" ]]; then
+    err "Expected 1 argument: <path>"
+    echo ""
+    usage_relink
+    exit 1
+  fi
+
+  check_sqlite3
+  check_git
+  check_opencode_db
+
+  path="$(resolve_path "$path")"
+
+  echo ""
+  echo -e "  ${BOLD}Relink Project After Root Commit Change${NC}"
+  echo "  ───────────────────────────────────────"
+  echo ""
+
+  if [[ ! -d "$path" ]]; then
+    err "Path does not exist: ${path}"
+    exit 1
+  fi
+
+  # ── Resolve NEW_ID ───────────────────────────────────────────────
+  local new_id
+  if [[ -n "$new_id_override" ]]; then
+    new_id="$new_id_override"
+  else
+    new_id="$(resolve_project_id_from_git "$path")"
+    if [[ "$new_id" == "global" ]]; then
+      err "Could not derive a project ID from git at: ${path}"
+      echo ""
+      echo "  The repository has no commits, or is not a git repository."
+      echo "  OpenCode needs at least one commit to derive a project ID."
+      exit 1
+    fi
+  fi
+
+  # ── Resolve OLD_ID ───────────────────────────────────────────────
+  local old_id=""
+  if [[ -n "$old_id_override" ]]; then
+    old_id="$old_id_override"
+  else
+    # Candidate 1: project row with this worktree but a different ID (most sessions wins)
+    old_id="$(sql_query "SELECT id FROM project p WHERE worktree = '$(sql_esc "$path")' AND id != '$(sql_esc "$new_id")' ORDER BY (SELECT COUNT(*) FROM session s WHERE s.project_id = p.id) DESC LIMIT 1;")"
+    # Candidate 2: cached value in .git/opencode
+    if [[ -z "$old_id" ]]; then
+      local cached=""
+      [[ -f "${path}/.git/opencode" ]] && cached="$(tr -d '[:space:]' < "${path}/.git/opencode")"
+      if [[ -n "$cached" && "$cached" != "$new_id" ]]; then
+        local cached_exists
+        cached_exists="$(sql_query "SELECT id FROM project WHERE id = '$(sql_esc "$cached")';")"
+        [[ -n "$cached_exists" ]] && old_id="$cached"
+      fi
+    fi
+  fi
+
+  if [[ -z "$old_id" || "$old_id" == "$new_id" ]]; then
+    # No old project to migrate — but JSON/cache may still be stale.
+    local new_in_db
+    new_in_db="$(sql_query "SELECT id FROM project WHERE id = '$(sql_esc "$new_id")';")"
+    if [[ -n "$new_in_db" ]]; then
+      ok "Project is already linked to ${new_id} in the database."
+      # Fix a stale cache file if needed
+      local cache_file="${path}/.git/opencode"
+      local cache_val=""
+      [[ -f "$cache_file" ]] && cache_val="$(tr -d '[:space:]' < "$cache_file")"
+      if [[ "$cache_val" != "$new_id" ]]; then
+        if [[ "$dry_run" == "true" ]]; then
+          info "[dry-run] Would update .git/opencode -> ${new_id}"
+        else
+          printf '%s' "$new_id" > "$cache_file"
+          ok "Updated .git/opencode -> ${new_id}"
+        fi
+      fi
+      echo ""
+      info "Nothing else to migrate."
+      exit 0
+    fi
+    err "Could not find an existing OpenCode project to relink for: ${path}"
+    echo ""
+    info "Known projects:"
+    sqlite3 -column -header "$OPENCODE_DB" "SELECT id, worktree FROM project;" 2>/dev/null || true
+    exit 1
+  fi
+
+  # ── Gather counts ────────────────────────────────────────────────
+  local session_count workspace_count permission_count new_exists
+  session_count="$(sql_query "SELECT COUNT(*) FROM session WHERE project_id = '$(sql_esc "$old_id")';")"
+  workspace_count="$(sql_query "SELECT COUNT(*) FROM workspace WHERE project_id = '$(sql_esc "$old_id")';")"
+  permission_count="$(sql_query "SELECT COUNT(*) FROM permission WHERE project_id = '$(sql_esc "$old_id")';")"
+  new_exists="$(sql_query "SELECT id FROM project WHERE id = '$(sql_esc "$new_id")';")"
+
+  info "Project to relink:"
+  echo "  Worktree:    ${path}"
+  echo "  Old ID:      ${old_id}"
+  echo "  New ID:      ${new_id}"
+  echo "  Sessions:    ${session_count}"
+  echo "  Workspaces:  ${workspace_count}"
+  echo "  Permissions: ${permission_count}"
+  if [[ -n "$new_exists" ]]; then
+    echo "  Mode:        MERGE (new project row already exists)"
+  else
+    echo "  Mode:        CREATE (new project row will be created from old)"
+  fi
+  echo ""
+
+  # ── Dry run ──────────────────────────────────────────────────────
+  if [[ "$dry_run" == "true" ]]; then
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    info "[dry-run] The following changes would be made:"
+    echo ""
+    if [[ -n "$new_exists" ]]; then
+      echo "  - Merge ${session_count} session(s) into existing project ${new_id}"
+    else
+      echo "  - Create project row ${new_id} (copied from ${old_id})"
+      echo "  - Re-point ${session_count} session(s) to ${new_id}"
+    fi
+    echo "  - Re-point ${workspace_count} workspace(s), ${permission_count} permission(s)"
+    echo "  - Delete old project row ${old_id}"
+    echo "  - Migrate storage/project/${old_id}.json -> ${new_id}.json"
+    echo "  - Migrate storage/session/${old_id}/ -> ${new_id}/"
+    echo "  - Update .git/opencode -> ${new_id}"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    info "[dry-run] No changes were made."
+    exit 0
+  fi
+
+  # ── Confirm ──────────────────────────────────────────────────────
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  info "The following changes will be made:"
+  echo ""
+  echo "  1. Back up opencode.db"
+  echo "  2. Migrate ${session_count} session(s) from ${old_id:0:12}... to ${new_id:0:12}..."
+  echo "  3. Migrate workspaces, permissions, and JSON artifacts"
+  echo "  4. Delete the old project row"
+  echo "  5. Update .git/opencode cache"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+
+  read -rp "Proceed? [y/N] " answer
+  if [[ "${answer,,}" != "y" ]]; then
+    info "Aborted."
+    exit 0
+  fi
+  echo ""
+
+  # ── Backup ───────────────────────────────────────────────────────
+  info "Creating backup..."
+  backup_database
+  ok "Database backed up to: ${BACKUP_DB_PATH}"
+  echo ""
+
+  # ── Migrate ──────────────────────────────────────────────────────
+  info "Migrating database references..."
+  migrate_project_id "$old_id" "$new_id"
+  if [[ "$MIGRATE_MODE" == "created" ]]; then
+    ok "Created new project row ${new_id} and re-pointed references"
+  else
+    ok "Merged sessions into existing project row ${new_id}"
+  fi
+
+  info "Migrating on-disk JSON artifacts..."
+  migrate_project_json_artifacts "$old_id" "$new_id" "$path"
+
+  printf '%s' "$new_id" > "${path}/.git/opencode"
+  ok "Updated .git/opencode -> ${new_id}"
+  echo ""
+
+  # ── Verify ───────────────────────────────────────────────────────
+  info "Verifying..."
+  local new_session_count old_session_count old_project_remaining
+  new_session_count="$(sql_query "SELECT COUNT(*) FROM session WHERE project_id = '$(sql_esc "$new_id")';")"
+  old_session_count="$(sql_query "SELECT COUNT(*) FROM session WHERE project_id = '$(sql_esc "$old_id")';")"
+  old_project_remaining="$(sql_query "SELECT COUNT(*) FROM project WHERE id = '$(sql_esc "$old_id")';")"
+
+  echo "  New project now has ${new_session_count} session(s)"
+  if [[ "$old_session_count" == "0" ]]; then
+    ok "No sessions left on the old project ID"
+  else
+    warn "${old_session_count} session(s) still on the old project ID"
+  fi
+  if [[ "$old_project_remaining" == "0" ]]; then
+    ok "Old project row removed"
+  else
+    warn "Old project row still present"
+  fi
+
+  local cache_check
+  cache_check="$(tr -d '[:space:]' < "${path}/.git/opencode" 2>/dev/null || echo "")"
+  if [[ "$cache_check" == "$new_id" ]]; then
+    ok "Cache file matches new project ID"
+  else
+    warn "Cache file mismatch: ${cache_check}"
+  fi
+
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  ok "Relink complete. Your sessions are now linked to the new root commit."
+  echo ""
+  echo "  Open the project with:"
+  echo "     cd \"${path}\" && opencode"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+}
+
 # ── Main: usage + subcommand dispatch ────────────────────────────────────────
 
 usage_main() {
@@ -1820,6 +2227,7 @@ Commands:
   relocate        Move a project directory and update all OpenCode references
   move-sessions   Reassign sessions from one project to another
   split-project   Create a new project entry and move sessions into it
+  relink          Re-link a project after its initial commit was recreated
 
 Options:
   --help, -h      Show this help
@@ -1831,6 +2239,7 @@ Examples:
   opencode-relocate relocate ~/old-path ~/new-path
   opencode-relocate move-sessions ~/repo-a ~/repo-b
   opencode-relocate split-project ~/monorepo ~/new-service
+  opencode-relocate relink ~/my-app
 
 Requirements: sqlite3, git, optionally jq
 EOF
@@ -1862,6 +2271,10 @@ main() {
     split-project)
       shift
       cmd_split_project "$@"
+      ;;
+    relink)
+      shift
+      cmd_relink "$@"
       ;;
     *)
       err "Unknown command: $1"
